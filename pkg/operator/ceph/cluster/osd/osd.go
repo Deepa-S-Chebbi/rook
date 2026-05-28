@@ -56,6 +56,9 @@ var (
 	waitForHealthyPGInterval = 10 * time.Second
 	waitForHealthyPGTimeout  = 15 * time.Minute
 	topologyValidated        bool
+	// osdVersionsDivergedSince records when OSD version divergence was first seen
+	// after an upgrade. After osdVersionsConvergeTimeout, we stop requeuing to avoid endless loops.
+	osdVersionsDivergedSince time.Time
 )
 
 const (
@@ -67,6 +70,9 @@ const (
 	prepareAppNameFmt               = "rook-ceph-osd-prepare-%s"
 	osdAppNameFmt                   = "rook-ceph-osd-%d"
 	defaultWaitTimeoutForHealthyOSD = 10 * time.Minute
+	// osdVersionsConvergeTimeout is the maximum time to keep requeuing the reconcile after
+	// an upgrade while waiting for all OSDs to report the same version to the monitors.
+	osdVersionsConvergeTimeout = 5 * time.Minute
 	// OsdIdLabelKey is the OSD label key
 	OsdIdLabelKey                  = "ceph-osd-id"
 	serviceAccountName             = "rook-ceph-osd"
@@ -341,7 +347,9 @@ func (c *Cluster) Start() error {
 	c.deleteAllStatusConfigMaps()
 
 	// The following block is used to apply any command(s) required by an upgrade
-	c.applyUpgradeOSDFunctionality()
+	if err := c.applyUpgradeOSDFunctionality(); err != nil {
+		return err
+	}
 
 	err = c.reconcileKeyRotationCronJob()
 	if err != nil {
@@ -1017,14 +1025,14 @@ func updateLocationWithNodeLabels(location *[]string, nodeLabels map[string]stri
 	return topologyAffinity
 }
 
-func (c *Cluster) applyUpgradeOSDFunctionality() {
+func (c *Cluster) applyUpgradeOSDFunctionality() (err error) {
 	var osdVersion *cephver.CephVersion
 
 	// Get all the daemons versions
 	versions, err := cephclient.GetAllCephDaemonVersions(c.context, c.clusterInfo)
 	if err != nil {
 		log.NamespacedWarning(c.clusterInfo.Namespace, logger, "failed to get ceph daemons versions; this likely means there are no osds yet. %v", err)
-		return
+		return nil
 	}
 
 	// If length is one, this clearly indicates that all the osds are running the same version
@@ -1032,25 +1040,52 @@ func (c *Cluster) applyUpgradeOSDFunctionality() {
 	// On an initial OSD bootstrap, by the time we reach this code, the OSDs haven't registered yet
 	// Basically, this task is happening too quickly and OSD pods are not running yet.
 	// That's not an issue since it's an initial bootstrap and not an update.
-	log.NamespacedInfo(c.clusterInfo.Namespace, logger, "osd versions detected: %+v", versions.Osd)
-	if len(versions.Osd) == 1 {
-		for v := range versions.Osd {
-			osdVersion, err = cephver.ExtractCephVersion(v)
-			if err != nil {
-				log.NamespacedWarning(c.clusterInfo.Namespace, logger, "failed to extract ceph version. %v", err)
-				return
-			}
-			// Ensure the required version of OSDs is set to the current consistent version,
-			// enabling the latest osd functionality and also preventing downgrades to a
-			// previous major ceph version.
-			log.NamespacedInfo(c.clusterInfo.Namespace, logger, "detected single osd version %q, setting require-osd-release %s", osdVersion, osdVersion.ReleaseName())
-			err = cephclient.EnableReleaseOSDFunctionality(c.context, c.clusterInfo, osdVersion.ReleaseName())
-			if err != nil {
-				log.NamespacedWarning(c.clusterInfo.Namespace, logger, "failed to enable new osd functionality. %v", err)
-				return
-			}
+	if len(versions.Osd) == 0 {
+		log.NamespacedInfo(c.clusterInfo.Namespace, logger, "no OSD versions reported yet, likely initial bootstrap; skipping require-osd-release")
+		return nil
+	}
+
+	// If length is greater than one, not all OSDs have converged to the same version yet.
+	if len(versions.Osd) > 1 {
+		now := time.Now()
+		if osdVersionsDivergedSince.IsZero() {
+			// First time seeing divergence — record the timestamp and requeue.
+			osdVersionsDivergedSince = now
+		}
+		if now.Sub(osdVersionsDivergedSince) < osdVersionsConvergeTimeout {
+			return errors.Errorf("OSD versions have not yet converged to a single version (currently %d versions reported: %v); "+
+				"requeuing reconcile to retry setting require-osd-release", len(versions.Osd), versions.Osd)
+		}
+		// We have been waiting longer than the timeout. An OSD may be permanently
+		// unable to update (e.g. node offline). Give up to avoid an endless reconcile loop.
+		log.NamespacedWarning(c.clusterInfo.Namespace, logger, "OSD versions have not converged after %v (currently %d versions reported: %v); "+
+			"skipping require-osd-release to avoid an endless reconcile loop",
+			osdVersionsConvergeTimeout, len(versions.Osd), versions.Osd)
+		osdVersionsDivergedSince = time.Time{}
+		return nil
+	}
+
+	// len(versions.Osd) == 1: all OSDs are running the same version.
+	// Reset the divergence tracker since the check succeeded.
+	osdVersionsDivergedSince = time.Time{}
+	for v := range versions.Osd {
+		osdVersion, err = cephver.ExtractCephVersion(v)
+		if err != nil {
+			log.NamespacedWarning(c.clusterInfo.Namespace, logger, "failed to extract ceph version. %v", err)
+			return nil
+		}
+		// Ensure the required version of OSDs is set to the current consistent version,
+		// enabling the latest osd functionality and also preventing downgrades to a
+		// previous major ceph version.
+		log.NamespacedInfo(c.clusterInfo.Namespace, logger, "all OSDs are running version %q, setting require-osd-release to %q", v, osdVersion.ReleaseName())
+		err = cephclient.EnableReleaseOSDFunctionality(c.context, c.clusterInfo, osdVersion.ReleaseName())
+		if err != nil {
+			log.NamespacedWarning(c.clusterInfo.Namespace, logger, "failed to enable new osd functionality. %v", err)
+			return nil
 		}
 	}
+
+	return
 }
 
 // deleteOSDDeployment deletes an existing OSD deployment and saves the information in the configmap
