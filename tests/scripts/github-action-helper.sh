@@ -38,6 +38,18 @@ fi
 # FUNCTIONS #
 #############
 
+# we know that kubectl exec is unreliable with k8s v1.36 in minikube.
+# This function can be used to help avoid relying on kubectl exec in this case.
+function kubectl_exec_is_unreliable() {
+	local version=""
+	version="$(kubectl version -o json 2>/dev/null | jq -r '.serverVersion.gitVersion // empty')"
+
+	if minikube status >/dev/null 2>&1 && [[ "$version" =~ ^v1\.36\. ]]; then
+		return 0
+	fi
+	return 1
+}
+
 function create_extra_disk() {
   sudo apt install -y targetcli-fb open-iscsi
   truncate -s 75G ~/iscsi-disk.img
