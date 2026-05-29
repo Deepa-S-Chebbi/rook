@@ -11,12 +11,18 @@ set -x
 LOG_DIR="${LOG_DIR%/}" # remove trailing slash if necessary
 mkdir -p "${LOG_DIR}"
 
-CEPH_CMD="kubectl -n ${CLUSTER_NAMESPACE} exec deploy/rook-ceph-tools -- ceph --connect-timeout 10"
 
-$CEPH_CMD -s >"${LOG_DIR}"/ceph-status.txt
-$CEPH_CMD osd dump >"${LOG_DIR}"/ceph-osd-dump.txt
-$CEPH_CMD report >"${LOG_DIR}"/ceph-report.txt
-$CEPH_CMD auth ls >"${LOG_DIR}"/ceph-auth-ls.txt
+
+if tests/scripts/github-action-helper.sh kubectl_exec_is_unreliable; then
+	echo "warning: skipping exec-based ceph diagnostics on minikube+k8s v1.36"
+else
+	CEPH_CMD="kubectl -n ${CLUSTER_NAMESPACE} exec deploy/rook-ceph-tools -- ceph --connect-timeout 10"
+
+	$CEPH_CMD -s >"${LOG_DIR}"/ceph-status.txt
+	$CEPH_CMD osd dump >"${LOG_DIR}"/ceph-osd-dump.txt
+	$CEPH_CMD report >"${LOG_DIR}"/ceph-report.txt
+	$CEPH_CMD auth ls >"${LOG_DIR}"/ceph-auth-ls.txt
+fi
 
 NAMESPACES=("$CLUSTER_NAMESPACE")
 if [[ "$OPERATOR_NAMESPACE" != "$CLUSTER_NAMESPACE" ]]; then
